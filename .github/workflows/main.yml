@@ -1,4 +1,3 @@
-
 name: Chrome Hearts Night Monitor
 
 on:
@@ -12,9 +11,11 @@ on:
           - test
           - seed
           - monitor
+          - once
         default: test
   schedule:
-    - cron: '0 17 * * *'
+    - cron: '37 16 * * *' # 01:37 JST, before the main drop window
+    - cron: '23 17 * * *' # 02:23 JST, backup if first run is delayed
 
 permissions:
   contents: write
@@ -26,7 +27,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 135
+    timeout-minutes: 165
     env:
       DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
       NOTIFY_METHOD: discord
@@ -34,77 +35,99 @@ jobs:
       CH_POLL_SECONDS: '60'
       CH_STARTUP_PING: '0'
     steps:
-      - name: Download repository
+      - name: Download latest repository state
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: true
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
       - name: Install dependencies
         run: pip install -r requirements.txt
-
+      - name: Verify Discord configuration
+        if: inputs.mode != 'seed'
+        run: |
+          test -n "$DISCORD_WEBHOOK_URL" || { echo "Missing DISCORD_WEBHOOK_URL secret"; exit 1; }
       - name: Test Discord
         if: inputs.mode == 'test'
         run: |
-          curl --fail --silent --show-error \
-            -H "Content-Type: application/json" \
-            -d '{"content":"Chrome Hearts monitor test OK"}' \
-            "$DISCORD_WEBHOOK_URL"
-
+          curl --fail --silent --show-error --max-time 20 -H "Content-Type: application/json" -d '{"content":"Chrome Hearts monitor test OK"}' "$DISCORD_WEBHOOK_URL"
       - name: Initialize existing products
         if: inputs.mode == 'seed'
         run: python chrome_hearts_monitor.py --seed
-
       - name: Save initial snapshot
         if: inputs.mode == 'seed'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f seen_products.json
-          git commit -m "Save initial product snapshot"
-          git push
-
-      - name: Night monitoring
-        if: github.event_name == 'schedule' || inputs.mode == 'monitor'
+          if ! git diff --cached --quiet; then
+            git commit -m "Save initial product snapshot"
+            git push
+          fi
+      - name: Night monitoring and delayed-run fallback
+        id: monitor
+        if: github.event_name == 'schedule' || inputs.mode == 'monitor' || inputs.mode == 'once'
         shell: bash
+        env:
+          RUN_MODE: ${{ inputs.mode || 'monitor' }}
         run: |
+          set -euo pipefail
           if [ ! -s seen_products.json ]; then
-            echo "Missing initial snapshot. Run seed first."
+            echo "Missing initial snapshot. Inspect before using seed."
             exit 1
           fi
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          in_window() {
+            local hour
+            hour=$(TZ=Asia/Tokyo date +%H)
+            [[ "$hour" == "01" || "$hour" == "02" || "$hour" == "03" ]]
+          }
+          alert_sent=0
+          last_result=0
+          echo "Monitor started at $(TZ=Asia/Tokyo date)"
+          if ! in_window; then
+            echo "Outside night window: perform one catch-up scan instead of skipping."
+          fi
           while true; do
-            NOW=$(date -u +%H%M)
-
-            if [ "$NOW" -ge 1900 ]; then
-              echo "Monitoring window finished"
-              break
-            fi
-
-            if [ "$NOW" -lt 1700 ]; then
-              sleep 15
-              continue
-            fi
-
-            START=$(date +%s)
-
-            python chrome_hearts_monitor.py --once
-
+            start=$(date +%s)
+            last_result=0
+            timeout --kill-after=10s 360s python chrome_hearts_monitor.py --once || last_result=$?
+            # Persist partially successful sweeps too, to avoid duplicate alerts.
             git add -f seen_products.json
             if ! git diff --cached --quiet; then
               git commit -m "Update monitored products"
               git push
             fi
-
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -lt 60 ]; then
-              sleep $((60 - ELAPSED))
+            if [ "$last_result" -ne 0 ]; then
+              echo "::warning::Product scan failed with exit code $last_result"
+              if [ "$alert_sent" -eq 0 ]; then
+                msg="⚠️ Chrome Hearts monitor: a scan failed (exit $last_result). Run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+                if curl --fail --silent --show-error --max-time 20 -H 'Content-Type: application/json' -d "$(jq -nc --arg content "$msg" '{content:$content}')" "$DISCORD_WEBHOOK_URL"; then
+                  alert_sent=1
+                  echo 'health_sent=1' >> "$GITHUB_OUTPUT"
+                fi
+              fi
+            fi
+            if [ "$RUN_MODE" = "once" ] || ! in_window; then
+              break
+            fi
+            elapsed=$(( $(date +%s) - start ))
+            if [ "$elapsed" -lt 60 ]; then
+              sleep $((60 - elapsed))
+            fi
+            if ! in_window; then
+              break
             fi
           done
+          echo "Monitoring finished at $(TZ=Asia/Tokyo date)"
+          exit "$last_result"
+      - name: Notify workflow failure
+        if: failure() && inputs.mode != 'test' && steps.monitor.outputs.health_sent != '1'
+        run: |
+          msg="⚠️ Chrome Hearts monitor job failed. See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl --fail --silent --show-error --max-time 20 -H 'Content-Type: application/json' -d "$(jq -nc --arg content "$msg" '{content:$content}')" "$DISCORD_WEBHOOK_URL"
